@@ -1,36 +1,44 @@
+from datetime import datetime, timedelta
+
 import dagster as dg
-import matplotlib.pyplot as plt
+from dagster_duckdb import DuckDBResource
 import geopandas as gpd
-import duckdb
-import os
+import pandas as pd
+import matplotlib.pyplot as plt
 
 from dagster_essentials.defs.assets import constants
+from dagster_essentials.defs.partitions import weekly_partition
 
+
+# src/dagster_essentials/defs/assets/metrics.py
 @dg.asset(
     deps=["taxi_trips", "taxi_zones"]
 )
-def manhattan_stats() -> None:
-    query = """
-        select
-            zones.zone,
-            zones.borough,
-            zones.geometry,
-            count(1) as num_trips,
-        from trips
-        left join zones on trips.pickup_zone_id = zones.zone_id
-        where borough = 'Manhattan' and geometry is not null
-        group by zone, borough, geometry
+def manhattan_stats(database: DuckDBResource) -> None:
+    """
+      Metrics on taxi trips in Manhattan
     """
 
-    conn = duckdb.connect(os.getenv("DUCKDB_DATABASE"))
-    trips_by_zone = conn.execute(query).fetch_df()
+    query = """
+      select
+        zones.zone,
+        zones.borough,
+        zones.geometry,
+        count(1) as num_trips,
+      from trips
+      left join zones on trips.pickup_zone_id = zones.zone_id
+      where geometry is not null
+      group by zone, borough, geometry
+    """
+
+    with database.get_connection() as conn:
+        trips_by_zone = conn.execute(query).fetch_df()
 
     trips_by_zone["geometry"] = gpd.GeoSeries.from_wkt(trips_by_zone["geometry"])
     trips_by_zone = gpd.GeoDataFrame(trips_by_zone)
 
     with open(constants.MANHATTAN_STATS_FILE_PATH, 'w') as output_file:
         output_file.write(trips_by_zone.to_json())
-
 
 @dg.asset(
     deps=["manhattan_stats"],
@@ -49,48 +57,52 @@ def manhattan_map() -> None:
     plt.savefig(constants.MANHATTAN_MAP_FILE_PATH, format="png", bbox_inches="tight")
     plt.close(fig)
 
+# src/dagster_essentials/defs/assets/metrics.py
+# src/dagster_essentials/defs/assets/metrics.py
+from dagster_essentials.defs.partitions import weekly_partition
+
 @dg.asset(
-    deps=["taxi_trips"]
+    deps=["taxi_trips"],
+    partitions_def=weekly_partition
 )
-def trips_by_week() -> None:
-    query = """
-        SELECT
-    -- Obtenir le dimanche de la semaine (début de semaine)
-    DATE_TRUNC('week', pickup_datetime) as period,
-    
-    -- Calculer la date de fin de semaine (samedi)
-    DATE_TRUNC('week', pickup_datetime) + INTERVAL '6 days' as week_end,
-    
-    -- Nombre de courses dans la semaine
-    COUNT(*) as total_trips,
-    
-    -- Somme des kilomètres parcourus
-    SUM(trip_distance) as trip_distance,
-    
-    -- Montant total encaissé
-    SUM(total_amount) as total_amount,
-    
-    -- Nombre de passagers total
-    SUM(passenger_count) as passenger_count,
-
-FROM trips
-
--- Filtrer les données valides (optionnel)
-WHERE 
-    pickup_datetime IS NOT NULL 
-    AND dropoff_datetime IS NOT NULL
-    AND trip_distance > 0
-    AND total_amount > 0
-
-GROUP BY 
-    DATE_TRUNC('week', pickup_datetime)
-
-ORDER BY 
-    period ASC;
+def trips_by_week(context: dg.AssetExecutionContext, database: DuckDBResource) -> None:
+    """
+      The number of trips per week, aggregated by week.
     """
 
-    conn = duckdb.connect(os.getenv("DUCKDB_DATABASE"))
-    trips_by_week = conn.execute(query).fetch_df()
+    period_to_fetch = context.partition_key
 
-    with open(constants.TRIPS_BY_WEEK_FILE_PATH, 'w') as output_file:
-        output_file.write(trips_by_week.to_csv())
+    # get all trips for the week
+    query = f"""
+        select vendor_id, total_amount, trip_distance, passenger_count
+        from trips
+        where pickup_datetime >= '{period_to_fetch}'
+            and pickup_datetime < '{period_to_fetch}'::date + interval '1 week'
+    """
+
+    with database.get_connection() as conn:
+        data_for_month = conn.execute(query).fetch_df()
+
+    aggregate = data_for_month.agg({
+        "vendor_id": "count",
+        "total_amount": "sum",
+        "trip_distance": "sum",
+        "passenger_count": "sum"
+    }).rename({"vendor_id": "num_trips"}).to_frame().T # type: ignore
+
+    # clean up the formatting of the dataframe
+    aggregate["period"] = period_to_fetch
+    aggregate['num_trips'] = aggregate['num_trips'].astype(int)
+    aggregate['passenger_count'] = aggregate['passenger_count'].astype(int)
+    aggregate['total_amount'] = aggregate['total_amount'].round(2).astype(float)
+    aggregate['trip_distance'] = aggregate['trip_distance'].round(2).astype(float)
+    aggregate = aggregate[["period", "num_trips", "total_amount", "trip_distance", "passenger_count"]]
+
+    try:
+        # If the file already exists, append to it, but replace the existing month's data
+        existing = pd.read_csv(constants.TRIPS_BY_WEEK_FILE_PATH)
+        existing = existing[existing["period"] != period_to_fetch]
+        existing = pd.concat([existing, aggregate]).sort_values(by="period")
+        existing.to_csv(constants.TRIPS_BY_WEEK_FILE_PATH, index=False)
+    except FileNotFoundError:
+        aggregate.to_csv(constants.TRIPS_BY_WEEK_FILE_PATH, index=False)
